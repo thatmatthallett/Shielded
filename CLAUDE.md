@@ -42,4 +42,10 @@ be shielded. Built for **WoW: Forever** (a Midnight-based client).
 
 ## Probe findings
 
-(Fill in from the probe log once CronikCRS has run it.)
+- **Combat log is off limits on Forever.** Registering
+  `COMBAT_LOG_EVENT_UNFILTERED` triggers the "blocked from an action only
+  available to the Blizzard UI" popup, and pcall can't suppress it. Only
+  register it when `issecretvalue == nil`. Tracking must come from aura data.
+  (Confirmed in game 2026-11-29.)
+
+(More to fill in from the probe log once CronikCRS has run it.)

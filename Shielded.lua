@@ -250,14 +250,21 @@ f:SetScript("OnEvent", function(_, event, ...)
         ShieldedProbeLog = ShieldedProbeLog or {}
         WS_NAME = spellName(WEAKENED_SOUL_ID)
         PWS_NAME = spellName(17)
-        local ok, err = pcall(f.RegisterEvent, f, "COMBAT_LOG_EVENT_UNFILTERED")
-        cleuOK = ok
+        -- The combat log is Blizzard-UI-only on Midnight-based clients (Forever):
+        -- registering for it shows the "blocked from an action" popup, and pcall
+        -- can't catch that. Only register on clients without secret values.
+        local cleu = "skipped (secret client)"
+        if issecretvalue == nil then
+            local ok, err = pcall(f.RegisterEvent, f, "COMBAT_LOG_EVENT_UNFILTERED")
+            cleuOK = ok
+            cleu = ok and "ok" or ("ERR " .. s(err))
+        end
         local apis = string.format(
             "APIs: GetAuraDataByIndex=%s GetAuraDuration=%s UnitDebuff=%s CLEU=%s issecretvalue=%s",
             s(C_UnitAuras and C_UnitAuras.GetAuraDataByIndex ~= nil),
             s(C_UnitAuras and C_UnitAuras.GetAuraDuration ~= nil),
             s(UnitDebuff ~= nil),
-            ok and "ok" or ("ERR " .. s(err)),
+            cleu,
             s(issecretvalue ~= nil))
         log("loaded. WS=" .. s(WS_NAME) .. " PWS=" .. s(PWS_NAME) .. ". " .. apis, true)
         print("|cff66ccffShielded|r probe build loaded. /shd help")
