@@ -1,0 +1,45 @@
+# Shielded: notes for Claude
+
+World of Warcraft addon by CronikCRS. Tracks the Weakened Soul debuff
+(left by Power Word: Shield) on you and your party, so a priest knows who can
+be shielded. Built for **WoW: Forever** (a Midnight-based client).
+
+## Working with CronikCRS
+
+- No em dashes, anywhere: code comments, docs, changelogs, chat.
+- Never use their real name. Refer to them as CronikCRS.
+- Prefer small, targeted edits over rewrites.
+- CronikCRS is an experienced frontend/UI developer, newer to WoW addon Lua.
+  Explain WoW-specific behavior plainly.
+- CronikCRS tests in game. Treat their in-game results as ground truth.
+- Staged work: pause for review at each logical break.
+- Sightline (`../Sightline/CLAUDE.md`) has confirmed Forever secret-value
+  rules. Read it before touching unit or aura APIs.
+
+## Design decisions (agreed 2026-11-29)
+
+- Standalone movable frame, one row per group member.
+- Track Weakened Soul from any priest, with a toggle for "only mine".
+  The toggle depends on `sourceUnit` / `isFromPlayerOrPlayerPet` being
+  readable; the probe checks this.
+- Party only for now. Raid support is a planned upgrade: keep unit lists
+  (`GROUP_UNITS`) and row layout data-driven, never hardcode 5 rows.
+
+## Stages
+
+1. **Probe (current).** `/shd probe`, `/shd all`, `/shd live`. Logs which
+   aura fields are secret, in and out of combat, plus whether secret timers
+   can be handed to a Cooldown widget. Log is saved to `ShieldedProbeLog` in
+   `D:\World of Warcraft\_forever_\WTF\Account\<acct>\SavedVariables\Shielded.lua`.
+2. Core tracker frame.
+3. Options and polish.
+4. Release (copy Sightline's packager workflow and .pkgmeta).
+
+## Setup
+
+- `D:\World of Warcraft\_forever_\Interface\AddOns\Shielded` is a junction to
+  this folder, so `/reload` in game picks up edits.
+
+## Probe findings
+
+(Fill in from the probe log once CronikCRS has run it.)

@@ -1,0 +1,6 @@
+# Keep consistent line endings for code and text files
+* text=auto eol=lf
+
+# Binary files
+*.tga binary
+*.png binary

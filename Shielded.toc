@@ -1,0 +1,8 @@
+## Interface: 120107, 120105, 120100, 16001, 50504, 38002, 20506, 11509
+## Title: Shielded
+## Notes: Tracks Weakened Soul on you and your party so you know who can take a Power Word: Shield.
+## Author: CronikCRS
+## Version: 0.1.0
+## SavedVariables: ShieldedDB, ShieldedProbeLog
+
+Shielded.lua
