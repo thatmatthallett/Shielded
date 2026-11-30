@@ -67,21 +67,33 @@ local function log(msg, quiet)
     if not quiet then print("|cff66ccffShielded|r " .. msg) end
 end
 
+-- Logs msg only the first time key is seen. Reset on entering and leaving
+-- combat, so each fight gets one line per kind of error instead of a flood.
+local onceSeen = {}
+local function logOnce(key, msg)
+    if onceSeen[key] then return end
+    onceSeen[key] = true
+    log(msg)
+end
+
 ---------------------------------------------------------------------------
 -- Aura reading
 ---------------------------------------------------------------------------
 
--- Returns a list of harmful aura tables for unit. Each entry is the raw
+-- Error text from the game can span lines ("...\nLua Taint: Shielded").
+local function oneLine(err)
+    return (s(err):gsub("%s*\n%s*", " / "))
+end
+
+-- Returns a list of harmful aura tables for unit, or nil plus the error text
+-- if the read failed (on Forever it throws in combat). Each entry is the raw
 -- AuraData table (modern) or a table built from UnitDebuff (older clients).
 local function harmfulAuras(unit)
     local out = {}
     if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
         for i = 1, 40 do
             local ok, a = pcall(C_UnitAuras.GetAuraDataByIndex, unit, i, "HARMFUL")
-            if not ok then
-                log(unit .. " GetAuraDataByIndex error: " .. s(a))
-                break
-            end
+            if not ok then return nil, oneLine(a) end
             if a == nil then break end
             out[#out + 1] = a
         end
@@ -100,12 +112,13 @@ end
 
 -- "yes", "no" or "unknown" (when the fields that would tell us are secret).
 local function isWeakenedSoul(a)
+    -- isSecret first: comparing a secret (even to nil) is not allowed.
     local id = a.spellId
-    if id ~= nil and not isSecret(id) then
+    if not isSecret(id) and id ~= nil then
         return id == WEAKENED_SOUL_ID and "yes" or "no"
     end
     local n = a.name
-    if n ~= nil and not isSecret(n) and WS_NAME then
+    if not isSecret(n) and n ~= nil and WS_NAME then
         return n == WS_NAME and "yes" or "no"
     end
     return "unknown"
@@ -116,6 +129,12 @@ local function describeAura(a)
         "name=%s id=%s dur=%s exp=%s src=%s mine=%s inst=%s",
         s(a.name), s(a.spellId), s(a.duration), s(a.expirationTime),
         s(a.sourceUnit), s(a.isFromPlayerOrPlayerPet), s(a.auraInstanceID))
+end
+
+-- Aura tables from the UNIT_AURA payload may refuse field access outright.
+local function safeDescribe(a)
+    local ok, d = pcall(describeAura, a)
+    return ok and d or ("describe ERROR: " .. oneLine(d))
 end
 
 -- Hidden cooldown widget, used to test whether secret timers can still be
@@ -135,8 +154,10 @@ local function widgetTests(unit, a)
     ok, err = pcall(function() testCD:SetCooldown(a.expirationTime - a.duration, a.duration) end)
     parts[#parts + 1] = "SetCooldown=" .. (ok and "ok" or "ERR")
 
-    if C_UnitAuras and C_UnitAuras.GetAuraDuration and a.auraInstanceID ~= nil then
-        local ok2, durObj = pcall(C_UnitAuras.GetAuraDuration, unit, a.auraInstanceID)
+    local okId, instId = pcall(function() return a.auraInstanceID end)
+    if not okId then instId = nil end
+    if C_UnitAuras and C_UnitAuras.GetAuraDuration and (isSecret(instId) or instId ~= nil) then
+        local ok2, durObj = pcall(C_UnitAuras.GetAuraDuration, unit, instId)
         parts[#parts + 1] = "GetAuraDuration=" .. (ok2 and type(durObj) or "ERR")
         if ok2 and durObj and testCD.SetCooldownFromDurationObject then
             local ok3 = pcall(testCD.SetCooldownFromDurationObject, testCD, durObj)
@@ -159,7 +180,11 @@ end
 
 local function probeUnit(unit, verbose)
     if not UnitExists(unit) then return end
-    local auras = harmfulAuras(unit)
+    local auras, err = harmfulAuras(unit)
+    if not auras then
+        log(string.format("%s aura read ERROR: %s", unitLabel(unit), err))
+        return
+    end
     local found = false
     for _, a in ipairs(auras) do
         local ws = isWeakenedSoul(a)
@@ -185,37 +210,146 @@ end
 
 local lastUnknown = {}
 
-local function onUnitAura(unit)
-    if not liveLogging or not IS_GROUP_UNIT[unit] or not UnitExists(unit) then return end
-    for _, a in ipairs(harmfulAuras(unit)) do
-        local ws = isWeakenedSoul(a)
-        if ws == "yes" then
-            -- Dedupe by instance ID only when it's a plain value (secrets can't be keys).
-            local id = a.auraInstanceID
-            local key = (id ~= nil and not isSecret(id)) and (unit .. ":" .. id) or nil
-            if not key or not lastUnknown[key] then
-                if key then lastUnknown[key] = true end
-                log(string.format("LIVE %s WS=yes %s | %s", unitLabel(unit), describeAura(a), widgetTests(unit, a)))
-            end
-        elseif ws == "unknown" then
-            local now = GetTime()
-            if not lastUnknown[unit] or now - lastUnknown[unit] > UNIT_THROTTLE then
-                lastUnknown[unit] = now
-                log(string.format("LIVE %s WS=unknown %s | %s", unitLabel(unit), describeAura(a), widgetTests(unit, a)))
+local function throttled(key)
+    local now = GetTime()
+    if lastUnknown[key] and now - lastUnknown[key] <= UNIT_THROTTLE then return true end
+    lastUnknown[key] = now
+    return false
+end
+
+-- Logs one aura if it is (or might be) Weakened Soul. src says which read
+-- route produced it: "idx" (GetAuraDataByIndex), "payload" (UNIT_AURA
+-- addedAuras) or "byid" (GetAuraDataByAuraInstanceID).
+local function reportAura(src, unit, a)
+    if isSecret(a) then
+        logOnce(src .. ":tbl:" .. unit, string.format("LIVE[%s] %s aura table is SECRET", src, unitLabel(unit)))
+        return
+    end
+    local ok, ws = pcall(isWeakenedSoul, a)
+    if not ok then
+        logOnce(src .. ":field:" .. unit, string.format("LIVE[%s] %s field read ERROR: %s", src, unitLabel(unit), oneLine(ws)))
+        return
+    end
+    if ws == "no" then return end
+    local line = string.format("LIVE[%s] %s WS=%s %s | %s", src, unitLabel(unit), ws, safeDescribe(a), widgetTests(unit, a))
+    if ws == "yes" then
+        -- Dedupe by instance ID only when it's a plain value (secrets can't be keys).
+        local okId, id = pcall(function() return a.auraInstanceID end)
+        local key = (okId and not isSecret(id) and id ~= nil) and (src .. ":" .. unit .. ":" .. id) or nil
+        if key then
+            if lastUnknown[key] then return end
+            lastUnknown[key] = true
+        elseif throttled(src .. ":ws:" .. unit) then
+            return
+        end
+        log(line)
+    elseif not throttled(src .. ":unk:" .. unit) then
+        log(line)
+    end
+end
+
+local function tryById(unit, id)
+    if not (C_UnitAuras and C_UnitAuras.GetAuraDataByAuraInstanceID) then return end
+    local ok, a = pcall(C_UnitAuras.GetAuraDataByAuraInstanceID, unit, id)
+    if not ok then
+        logOnce("byid:err:" .. unit, string.format("LIVE[byid] %s ERROR: %s", unitLabel(unit), oneLine(a)))
+        return
+    end
+    if isSecret(a) or a ~= nil then reportAura("byid", unit, a) end
+end
+
+-- Tests the UNIT_AURA payload (updateInfo). It may carry aura data, or at
+-- least instance IDs, even when the index scan is refused in combat.
+local function probePayload(unit, info)
+    if isSecret(info) then
+        logOnce("payload:secret:" .. unit, string.format("LIVE[payload] %s updateInfo is SECRET", unitLabel(unit)))
+        return
+    end
+    if info == nil then return end
+    local ok, err = pcall(function()
+        local added, updated = info.addedAuras, info.updatedAuraInstanceIDs
+        logOnce("payload:seen:" .. unit, string.format(
+            "LIVE[payload] %s first update this phase: full=%s added=%s updated=%s removed=%s",
+            unitLabel(unit), s(info.isFullUpdate),
+            added and s(#added) or "nil", updated and s(#updated) or "nil",
+            info.removedAuraInstanceIDs and s(#info.removedAuraInstanceIDs) or "nil"))
+        if added then
+            for _, a in ipairs(added) do
+                reportAura("payload", unit, a)
+                local okId, id = pcall(function() return a.auraInstanceID end)
+                if okId then tryById(unit, id) end
             end
         end
+        if updated then
+            for _, id in ipairs(updated) do tryById(unit, id) end
+        end
+    end)
+    if not ok then
+        logOnce("payload:err:" .. unit, string.format("LIVE[payload] %s ERROR: %s", unitLabel(unit), oneLine(err)))
+    end
+end
+
+local function onUnitAura(unit, info)
+    if not liveLogging or not IS_GROUP_UNIT[unit] or not UnitExists(unit) then return end
+    local auras, err = harmfulAuras(unit)
+    if auras then
+        for _, a in ipairs(auras) do reportAura("idx", unit, a) end
+    else
+        logOnce("idx:err:" .. unit, string.format("LIVE[idx] %s ERROR: %s", unitLabel(unit), err))
+    end
+    probePayload(unit, info)
+end
+
+-- Which group unit is your current target, if any. UnitIsUnit can return
+-- nil or a secret, so coerce and check.
+local function targetGroupUnit()
+    if not UnitExists("target") then return "no target" end
+    for _, u in ipairs(GROUP_UNITS) do
+        if UnitExists(u) then
+            local ok, r = pcall(UnitIsUnit, "target", u)
+            if not ok then return "ERR " .. oneLine(r) end
+            if isSecret(r) then return "SECRET" end
+            if r then return u end
+        end
+    end
+    return "not in group"
+end
+
+-- Matches a plain name (from UNIT_SPELLCAST_SENT) to a group unit.
+local function groupUnitByName(name)
+    if isSecret(name) then return "SECRET" end
+    if name == nil or name == "" then return "none" end
+    local short = name:match("^[^-]+") or name
+    for _, u in ipairs(GROUP_UNITS) do
+        local ok, n = pcall(UnitName, u)
+        if ok and not isSecret(n) and n ~= nil and (n == name or n == short) then return u end
+    end
+    return "not in group"
+end
+
+local function isPWS(spellID)
+    if isSecret(spellID) then return nil end
+    local n = spellName(spellID)
+    return n ~= nil and n == PWS_NAME
+end
+
+local function onSpellcastSent(unit, target, _, spellID)
+    if not liveLogging or unit ~= "player" then return end
+    local pws = isPWS(spellID)
+    if pws == nil then
+        logOnce("sent:secret", "SENT player spellID=SECRET")
+    elseif pws then
+        log(string.format("SENT player PWS target=%s -> unit=%s", s(target), groupUnitByName(target)))
     end
 end
 
 local function onSpellcast(unit, _, spellID)
     if not liveLogging or unit ~= "player" then return end
-    if isSecret(spellID) then
+    local pws = isPWS(spellID)
+    if pws == nil then
         log("CAST player spellID=SECRET")
-        return
-    end
-    local n = spellName(spellID)
-    if n and n == PWS_NAME then
-        log(string.format("CAST player %s (%s)", n, s(spellID)))
+    elseif pws then
+        log(string.format("CAST player %s (%s) target=%s", PWS_NAME, s(spellID), targetGroupUnit()))
     end
 end
 
@@ -241,8 +375,21 @@ local f = CreateFrame("Frame")
 f:RegisterEvent("PLAYER_LOGIN")
 f:RegisterEvent("UNIT_AURA")
 f:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
+f:RegisterEvent("UNIT_SPELLCAST_SENT")
 f:RegisterEvent("PLAYER_REGEN_DISABLED")
 f:RegisterEvent("PLAYER_REGEN_ENABLED")
+
+-- Logs every function name under C_UnitAuras, so we know what this client
+-- offers rather than guessing.
+local function logAuraAPIs()
+    if not C_UnitAuras then log("C_UnitAuras: missing", true); return end
+    local names = {}
+    for k, v in pairs(C_UnitAuras) do
+        if type(v) == "function" then names[#names + 1] = tostring(k) end
+    end
+    table.sort(names)
+    log("C_UnitAuras (" .. #names .. "): " .. table.concat(names, ", "), true)
+end
 
 f:SetScript("OnEvent", function(_, event, ...)
     if event == "PLAYER_LOGIN" then
@@ -267,16 +414,25 @@ f:SetScript("OnEvent", function(_, event, ...)
             cleu,
             s(issecretvalue ~= nil))
         log("loaded. WS=" .. s(WS_NAME) .. " PWS=" .. s(PWS_NAME) .. ". " .. apis, true)
-        print("|cff66ccffShielded|r probe build loaded. /shd help")
+        logAuraAPIs()
+        -- Live logging survives /reload, so a reload mid-session can't
+        -- silently switch it off.
+        liveLogging = ShieldedDB.live == true
+        print("|cff66ccffShielded|r probe build loaded. Live logging "
+            .. (liveLogging and "ON" or "off") .. ". /shd help")
     elseif event == "UNIT_AURA" then
-        onUnitAura((...))
+        onUnitAura(...)
     elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
         onSpellcast(...)
+    elseif event == "UNIT_SPELLCAST_SENT" then
+        onSpellcastSent(...)
     elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
         onCombatLog()
     elseif event == "PLAYER_REGEN_DISABLED" then
+        onceSeen = {}
         if liveLogging then log("--- entered combat", true); probeAll(false) end
     elseif event == "PLAYER_REGEN_ENABLED" then
+        onceSeen = {}
         if liveLogging then log("--- left combat", true) end
     end
 end)
@@ -291,9 +447,14 @@ SlashCmdList.SHIELDED = function(msg)
         probeAll(true)
     elseif cmd == "live" then
         liveLogging = not liveLogging
+        ShieldedDB.live = liveLogging
         lastUnknown = {}
-        print("|cff66ccffShielded|r live logging " .. (liveLogging and "ON" or "OFF"))
+        onceSeen = {}
+        print("|cff66ccffShielded|r live logging " .. (liveLogging and "ON" or "OFF") .. " (stays on across reloads)")
         log("live logging " .. (liveLogging and "on" or "off"), true)
+    elseif cmd == "api" then
+        logAuraAPIs()
+        print("|cff66ccffShielded|r C_UnitAuras function list written to the log")
     elseif cmd == "clear" then
         ShieldedProbeLog = {}
         print("|cff66ccffShielded|r log cleared")
@@ -301,7 +462,8 @@ SlashCmdList.SHIELDED = function(msg)
         print("|cff66ccffShielded|r probe commands:")
         print("  /shd probe  - snapshot Weakened Soul on you + party")
         print("  /shd all    - snapshot every debuff (verbose)")
-        print("  /shd live   - toggle live logging (auras, PW:S casts, combat log)")
+        print("  /shd live   - toggle live logging (auras, PW:S casts); stays on across reloads")
+        print("  /shd api    - log the C_UnitAuras function list")
         print("  /shd clear  - clear the saved log")
         print("  Log saves to SavedVariables on /reload or logout. Entries: " .. #(ShieldedProbeLog or {}))
     end

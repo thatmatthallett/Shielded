@@ -48,4 +48,17 @@ be shielded. Built for **WoW: Forever** (a Midnight-based client).
   register it when `issecretvalue == nil`. Tracking must come from aura data.
   (Confirmed in game 2026-11-29.)
 
-(More to fill in from the probe log once CronikCRS has run it.)
+- **Out of combat, auras are fully readable** for you and party members:
+  `C_UnitAuras.GetAuraDataByIndex(unit, i, "HARMFUL")` returns plain values
+  for name, spellId (6788), duration (15), expirationTime, sourceUnit,
+  isFromPlayerOrPlayerPet and auraInstanceID. Timer math, `SetCooldown`,
+  `GetAuraDuration` (returns a userdata duration object) and
+  `SetCooldownFromDurationObject` all work. (Confirmed 2026-11-29, world and
+  dungeon.)
+- **In combat, `GetAuraDataByIndex` throws** for every unit, including
+  `player`: "Auras cannot be accessed when secret while tainted by
+  'Shielded'". It errors outright rather than handing back secret values, so
+  the Sightline pass-secrets-to-widgets trick doesn't apply to this call.
+  (Confirmed in a dungeon 2026-11-29.)
+- **`UNIT_SPELLCAST_SUCCEEDED` spellID stays readable in combat.** Your own
+  Power Word: Shield casts (6065) were logged mid-fight.
